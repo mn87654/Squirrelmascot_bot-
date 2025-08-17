@@ -1,0 +1,276 @@
+requirements.txt
+aiogram==3.10.0
+SQLAlchemy==2.0.32
+asyncpg==0.29.0
+alembic==1.13.2
+python-dotenv==1.0.1
+pydantic-settings==2.4.0
+aiofiles==24.1.0
+
+runtime.txt
+python-3.12.4
+
+Procfile
+worker: python app.py
+
+settings.py
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    BOT_TOKEN: str
+    ADMINS: str = ""
+    DATABASE_URL: str = "sqlite+aiosqlite:///./squirrel.db"
+    MAIN_CHANNEL_ID: str = ""
+    DAILY_REWARD: int = 100
+    REFERRAL_REWARD: int = 200
+    TASK_JOIN_REWARD: int = 100
+    TIMEZONE: str = "UTC"
+
+    class Config:
+        env_file = ".env"
+        case_sensitive = True
+
+settings = Settings()
+
+models.py
+from sqlalchemy.orm import declarative_base, Mapped, mapped_column
+from sqlalchemy import Integer, BigInteger, String, ForeignKey, DateTime, Boolean, UniqueConstraint
+from datetime import datetime, timezone
+
+Base = declarative_base()
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tg_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    coins: Mapped[int] = mapped_column(Integer, default=0)
+    referred_by: Mapped[int | None] = mapped_column(ForeignKey("users.tg_id"), nullable=True)
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_daily: Mapped[datetime | None]
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    type: Mapped[str] = mapped_column(String)
+    title: Mapped[str] = mapped_column(String)
+    data: Mapped[str] = mapped_column(String)
+    reward: Mapped[int] = mapped_column(Integer, default=100)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class TaskCompletion(Base):
+    __tablename__ = "task_completions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_tg_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    task_id: Mapped[int] = mapped_column(Integer, ForeignKey("tasks.id"))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    __table_args__ = (UniqueConstraint('user_tg_id', 'task_id', 'completed_at', name='uq_user_task_day'),)
+
+database.py
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy import select, delete
+from datetime import datetime, timezone
+from settings import settings
+from models import Base, User, Task, TaskCompletion
+
+engine = create_async_engine(settings.DATABASE_URL, echo=False, pool_pre_ping=True)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+async def init_db():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+async def get_or_create_user(tg_id: int, referred_by: int | None = None):
+    async with SessionLocal() as session:
+        res = await session.execute(select(User).where(User.tg_id == tg_id))
+        user = res.scalar_one_or_none()
+        if user:
+            return user, False
+        user = User(tg_id=tg_id, referred_by=referred_by)
+        session.add(user)
+        await session.commit()
+        return user, True
+
+async def add_coins(tg_id: int, amount: int):
+    async with SessionLocal() as session:
+        res = await session.execute(select(User).where(User.tg_id == tg_id))
+        user = res.scalar_one()
+        user.coins += amount
+        await session.commit()
+        return user.coins
+
+async def set_coins(tg_id: int, amount: int):
+    async with SessionLocal() as session:
+        res = await session.execute(select(User).where(User.tg_id == tg_id))
+        user = res.scalar_one()
+        user.coins = amount
+        await session.commit()
+        return user.coins
+
+async def get_balance(tg_id: int) -> int:
+    async with SessionLocal() as session:
+        res = await session.execute(select(User.coins).where(User.tg_id == tg_id))
+        return res.scalar_one_or_none() or 0
+
+async def can_claim_daily(tg_id: int) -> bool:
+    async with SessionLocal() as session:
+        res = await session.execute(select(User).where(User.tg_id == tg_id))
+        user = res.scalar_one()
+        if user.last_daily is None:
+            return True
+        return (datetime.now(timezone.utc) - user.last_daily).total_seconds() >= 24*3600
+
+async def claim_daily(tg_id: int, reward: int) -> int:
+    async with SessionLocal() as session:
+        res = await session.execute(select(User).where(User.tg_id == tg_id))
+        user = res.scalar_one()
+        user.coins += reward
+        user.last_daily = datetime.now(timezone.utc)
+        await session.commit()
+        return user.coins
+
+async def list_active_tasks():
+    async with SessionLocal() as session:
+        res = await session.execute(select(Task).where(Task.active == True))
+        return res.scalars().all()
+
+async def add_task(task_type: str, title: str, data: str, reward: int):
+    async with SessionLocal() as session:
+        t = Task(type=task_type, title=title, data=data, reward=reward, active=True)
+        session.add(t)
+        await session.commit()
+        return t.id
+
+async def remove_task(task_id: int):
+    async with SessionLocal() as session:
+        await session.execute(delete(Task).where(Task.id == task_id))
+        await session.commit()
+
+async def mark_task_complete(user_tg_id: int, task_id: int):
+    async with SessionLocal() as session:
+        tc = TaskCompletion(user_tg_id=user_tg_id, task_id=task_id)
+        session.add(tc)
+        res = await session.execute(select(Task.reward).where(Task.id == task_id))
+        reward = res.scalar_one()
+        resu = await session.execute(select(User).where(User.tg_id == user_tg_id))
+        user = resu.scalar_one()
+        user.coins += reward
+        await session.commit()
+
+async def completed_today(user_tg_id: int, task_id: int) -> bool:
+    async with SessionLocal() as session:
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        res = await session.execute(
+            select(TaskCompletion).where(
+                TaskCompletion.user_tg_id == user_tg_id,
+                TaskCompletion.task_id == task_id,
+                TaskCompletion.completed_at >= start
+            )
+        )
+        return res.scalar_one_or_none() is not None
+
+services.py
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import ChatMemberAdministrator, ChatMemberOwner, ChatMemberMember
+
+async def is_member(bot: Bot, channel: str | int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id=channel, user_id=user_id)
+        return isinstance(member, (ChatMemberMember, ChatMemberAdministrator, ChatMemberOwner))
+    except TelegramBadRequest:
+        return False
+
+def make_ref_link(bot_username: str, user_id: int) -> str:
+    return f"https://t.me/{bot_username}?start=ref_{user_id}"
+
+app.py
+            text = (
+                f"Join the channel: {task.data}\n"
+                "Then press 'Check' below."
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Open channel", url=f"https://t.me/{task.data.lstrip('@')}")],
+                [InlineKeyboardButton(text="Check ✅", callback_data=f"verify:{task_id}")]
+            ])
+            await cb.message.edit_text(text, reply_markup=kb)
+        else:
+            await mark_task_complete(cb.from_user.id, task_id)
+            await cb.message.edit_text(f"✅ Verified! You earned {task.reward} coins.")
+    else:
+        await cb.message.edit_text("Unknown task type.")
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("verify:"))
+async def cb_verify(cb: CallbackQuery):
+    task_id = int(cb.data.split(":")[1])
+    tasks = await list_active_tasks()
+    task = next((t for t in tasks if t.id == task_id), None)
+    if not task:
+        await cb.answer("Task not found", show_alert=True); return
+    if await completed_today(cb.from_user.id, task_id):
+        await cb.answer("Already completed today", show_alert=True); return
+
+    if task.type == "join_channel":
+        joined = await is_member(BOT, task.data, cb.from_user.id)
+        if joined:
+            await mark_task_complete(cb.from_user.id, task_id)
+            await cb.message.edit_text(f"✅ Verified! You earned {task.reward} coins.")
+        else:
+            await cb.answer("Not joined yet.", show_alert=True)
+
+@dp.message(Command("addtask"))
+async def admin_addtask(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply("Admins only.")
+    try:
+        _, ttype, data, reward, *title = message.text.split()
+        reward = int(reward)
+        title = " ".join(title) or f"Join {data}"
+        task_id = await add_task(ttype, title, data, reward)
+        await message.reply(f"Added task #{task_id}: {title}")
+    except Exception:
+        await message.reply("Usage: /addtask join_channel @channel 100 Optional Title")
+
+@dp.message(Command("removetask"))
+async def admin_removetask(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply("Admins only.")
+    try:
+        _, task_id = message.text.split()
+        await remove_task(int(task_id))
+        await message.reply("Removed.")
+    except:
+        await message.reply("Usage: /removetask <task_id>")
+
+@dp.message(Command("setcoins"))
+async def admin_setcoins(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply("Admins only.")
+    try:
+        _, tg_id, amount = message.text.split()
+        newb = await set_coins(int(tg_id), int(amount))
+        await message.reply(f"Set coins for {tg_id} to {newb}.")
+    except:
+        await message.reply("Usage: /setcoins <tg_id> <amount>")
+
+@dp.message(Command("help"))
+async def help_cmd(message: Message):
+    await message.reply(
+        "How to play:\n"
+        "- /daily to claim every 24h.\n"
+        "- /tasks to complete daily channel joins.\n"
+        "- /invite to get your referral link."
+    )
+
+async def main():
+    await init_db()
+    await dp.start_polling(BOT)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
